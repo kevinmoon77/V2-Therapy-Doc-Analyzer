@@ -1,0 +1,16 @@
+fastapi
+uvicorn
+pydantic
+torch
+transformers
+cryptography
+faiss-cpu
+numpy
+requests
+pyqt6
+pymupdf
+pytesseract
+Pillow
+spacy
+sentence-transformers
+datasets
