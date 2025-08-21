@@ -1,6 +1,7 @@
 import os
 import base64
 import requests
+import httpx
 import torch
 import numpy as np
 
@@ -11,16 +12,19 @@ from pydantic import BaseModel
 from typing import List, Dict
 
 from transformers import AutoTokenizer, AutoModelForSequenceClassification
-from sentence_transformers import SentenceTransformer
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 app = FastAPI(title="Medicare Analyzer Backend with Apollo Chat", version="1.0")
 
-PASSWORD_FILE = "password.txt"
-AES_KEY_FILE = "aes_key.bin"
-THRESHOLD = 0.5
+PASSWORD_FILE = os.getenv("PASSWORD_FILE", "password.txt")
+AES_KEY_FILE = os.getenv("AES_KEY_FILE", "aes_key.bin")
+THRESHOLD = float(os.getenv("THRESHOLD", "0.5"))
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+APOLLO_URL = os.getenv("APOLLO_URL", "http://localhost:8001/api/chat")
+
+# HTTP Basic scheme
+security = HTTPBasic()
 
 # ------------------------------
 # Load ClinicalBERT Model
@@ -36,8 +40,11 @@ model = AutoModelForSequenceClassification.from_pretrained(
 ).to(DEVICE)
 model.eval()
 
-# Optional Semantic Embeddings
-sbert_model = SentenceTransformer("sentence-transformers/all-mpnet-base-v2")
+# Optional Semantic Embeddings (disabled by default)
+ENABLE_SBERT = os.getenv("ENABLE_SBERT", "0") == "1"
+if ENABLE_SBERT:
+    from sentence_transformers import SentenceTransformer
+    sbert_model = SentenceTransformer("sentence-transformers/all-mpnet-base-v2")
 
 # ------------------------------
 # Load/Generate AES Key
@@ -64,7 +71,7 @@ def get_password():
         return f.read().strip()
 
 
-def verify(credentials: HTTPBasicCredentials = Depends()):
+def verify(credentials: HTTPBasicCredentials = Depends(security)):
     pwd = get_password()
     if credentials.username != "admin" or credentials.password != pwd:
         raise HTTPException(status_code=401, detail="Unauthorized")
@@ -160,12 +167,12 @@ async def chat(request: Request, credentials: HTTPBasicCredentials = Depends(ver
         user_input = data.get("input")
         if not user_input:
             return JSONResponse({"error": "Empty input"}, status_code=400)
-        apollo_url = "http://localhost:8001/api/chat"
-        resp = requests.post(apollo_url, json={"input": user_input}, timeout=60)
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(APOLLO_URL, json={"input": user_input})
         resp.raise_for_status()
         ai_reply = resp.json().get("response") or resp.json().get("reply") or "[No response]"
         return {"response": ai_reply}
-    except requests.RequestException as e:
+    except httpx.RequestError as e:
         return JSONResponse({"error": f"Apollo server error: {str(e)}"}, status_code=500)
     except Exception as ex:
         return JSONResponse({"error": f"Unexpected error: {str(ex)}"}, status_code=500)
@@ -200,3 +207,11 @@ def health():
         "labels": labels,
         "aes_key_b64": aes_key_b64,
     }
+
+
+if __name__ == "__main__":
+    import uvicorn
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", "8000"))
+    reload = os.getenv("RELOAD", "0") == "1"
+    uvicorn.run("main:app", host=host, port=port, reload=reload)
