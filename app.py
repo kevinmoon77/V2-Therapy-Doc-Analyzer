@@ -21,8 +21,13 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 API_USERNAME = None
 API_PASSWORD = None
-API_BASE_URL = "http://localhost:8000"
+API_BASE_URL = os.getenv("API_BASE_URL", "http://localhost:8000")
 SECRET_KEY = None
+
+HTTP_TIMEOUT = int(os.getenv("HTTP_TIMEOUT", "60"))
+
+_tesseract_checked = False
+_tesseract_available = True
 
 primary_style = "background-color: #007BFF; color: white; font-weight: bold; padding: 8px 15px;"
 destructive_style = "background-color: #DC3545; color: white; font-weight: bold; padding: 8px 15px;"
@@ -30,16 +35,39 @@ destructive_style = "background-color: #DC3545; color: white; font-weight: bold;
 
 def extract_text_with_ocr(pdf_path):
     doc = fitz.open(pdf_path)
-    text = ""
-    for page in doc:
-        page_text = page.get_text()
-        if page_text.strip():
-            text += page_text
-        else:
-            pix = page.get_pixmap()
-            img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-            text += pytesseract.image_to_string(img)
-    return text
+    try:
+        text = ""
+        for page in doc:
+            page_text = page.get_text()
+            if page_text.strip():
+                text += page_text
+            else:
+                # Use higher DPI for better OCR quality without excessive memory use
+                pix = page.get_pixmap(dpi=200)
+                img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+                try:
+                    global _tesseract_checked, _tesseract_available
+                    if not _tesseract_checked:
+                        try:
+                            _ = pytesseract.get_tesseract_version()
+                            _tesseract_available = True
+                        except Exception:
+                            _tesseract_available = False
+                            QTimer.singleShot(0, lambda: QMessageBox.warning(None, "OCR Warning", "Tesseract not found. OCR will be skipped for image-only PDFs."))
+                        _tesseract_checked = True
+                    if _tesseract_available:
+                        text += pytesseract.image_to_string(img)
+                    else:
+                        text += ""
+                except Exception:
+                    # Tesseract might be missing or OCR failed; continue without crashing
+                    text += ""
+        return text
+    finally:
+        try:
+            doc.close()
+        except Exception:
+            pass
 
 
 def encrypt_payload(plain_text):
@@ -79,7 +107,7 @@ class LoginDialog(QDialog):
         API_USERNAME = self.username_edit.text()
         API_PASSWORD = self.password_edit.text()
         try:
-            r = requests.get(f"{API_BASE_URL}/health", auth=(API_USERNAME, API_PASSWORD), timeout=5)
+            r = requests.get(f"{API_BASE_URL}/health", auth=(API_USERNAME, API_PASSWORD), timeout=HTTP_TIMEOUT)
             r.raise_for_status()
             data = r.json()
             if "aes_key_b64" in data:
@@ -126,6 +154,7 @@ class ChangePasswordDialog(QDialog):
                 f"{API_BASE_URL}/change_password",
                 params={"new_password": self.new_pw.text()},
                 auth=(API_USERNAME, self.current_pw.text()),
+                timeout=HTTP_TIMEOUT,
             )
             resp.raise_for_status()
             QMessageBox.information(self, "Success", "Password changed successfully")
@@ -166,7 +195,7 @@ class ChatWindow(QWidget):
             headers = {"Content-Type": "application/json"}
             payload = {"input": prompt}
             response = requests.post(url, json=payload, headers=headers,
-                                     auth=(API_USERNAME, API_PASSWORD), timeout=60)
+                                     auth=(API_USERNAME, API_PASSWORD), timeout=HTTP_TIMEOUT)
             response.raise_for_status()
             data = response.json()
             ai_text = data.get("response", "[No response]")
@@ -342,14 +371,6 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "Warning", "Please load reports first.")
             return
 
-        self.full_report_text = ""
-        for pdf_path in self.current_reports:
-            self.chat_window.append_message("System", f"Extracting text from: {os.path.basename(pdf_path)}")
-            try:
-                self.full_report_text += extract_text_with_ocr(pdf_path) + "\n\n"
-            except Exception as e:
-                self.chat_window.append_message("System", f"Failed to extract text from {pdf_path}: {e}")
-
         self.analysis_stop_flag.clear()
         self.status_label.setText("Analysis Running...")
         self.status_label.setStyleSheet("background-color: #90EE90; padding: 10px; font-weight: bold; font-size: 16px;")
@@ -362,8 +383,30 @@ class MainWindow(QWidget):
 
     def _analysis_thread(self):
         try:
+            # Extract text from reports in background
+            self.update_progress_text("Extracting text from reports...")
+            aggregated_text = ""
+            total_reports = len(self.current_reports)
+            for index, pdf_path in enumerate(self.current_reports, start=1):
+                if self.analysis_stop_flag.is_set():
+                    self.update_progress_text("Analysis canceled.")
+                    return
+                self.chat_window.append_message("System", f"Extracting text from: {os.path.basename(pdf_path)}")
+                try:
+                    extracted = extract_text_with_ocr(pdf_path)
+                except Exception as e:
+                    extracted = ""
+                    self.chat_window.append_message("System", f"Failed to extract text from {pdf_path}: {e}")
+                aggregated_text += extracted + "\n\n"
+                progress_value = int(10 + (index / max(total_reports, 1)) * 50)
+                self.update_progress(progress_value)
+
+            if self.analysis_stop_flag.is_set():
+                self.update_progress_text("Analysis canceled.")
+                return
+
             self.update_progress_text("Encrypting report text...")
-            encrypted_text = encrypt_payload(self.full_report_text)
+            encrypted_text = encrypt_payload(aggregated_text)
 
             if self.analysis_stop_flag.is_set():
                 self.update_progress_text("Analysis canceled.")
@@ -374,7 +417,7 @@ class MainWindow(QWidget):
                 f"{API_BASE_URL}/analyze",
                 json={"encrypted_note_text": [encrypted_text]},
                 auth=(API_USERNAME, API_PASSWORD),
-                timeout=90,
+                timeout=HTTP_TIMEOUT,
             )
 
             if self.analysis_stop_flag.is_set():
